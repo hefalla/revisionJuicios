@@ -221,11 +221,11 @@ def _obtener_driver_path(cache_file: str, manager_fn) -> str:
 
 
 def _aplicar_opciones_comunes(opts) -> None:
-    # Chrome en Windows requiere forward slashes en el path de descarga
-    _dl_path = cfg.carpeta_descarga.replace("\\", "/")
-    os.makedirs(_dl_path, exist_ok=True)
+    # NOTA: en Chrome headless --headless=new, los prefs de download son ignorados.
+    # La ruta real se fija después vía Browser.setDownloadBehavior (ver configurar_driver).
+    # Mantenemos los prefs para compatibilidad con Chrome sin headless / versiones antiguas.
     prefs = {
-        "download.default_directory": _dl_path,
+        "download.default_directory": cfg.carpeta_descarga,
         "download.prompt_for_download": False,
         "download.directory_upgrade": True,
         "download.open_pdf_in_system_reader": False,
@@ -285,18 +285,34 @@ def configurar_driver():
             "NAVEGADOR_NO_ENCONTRADO: No se encontró Google Chrome ni Microsoft Edge."
         )
 
-    _dl_path = cfg.carpeta_descarga.replace("\\", "/")
-    driver.execute_cdp_cmd(
-        "Page.setDownloadBehavior",
-        {"behavior": "allow", "downloadPath": _dl_path},
-    )
+    # Crear carpeta temporal exclusiva para esta sesión de descarga.
+    # Esto garantiza que sabemos exactamente dónde Chrome dejará el archivo,
+    # sin importar qué archivos viejos haya en cfg.carpeta_descarga.
+    import uuid as _uuid
+    carpeta_tmp = os.path.join(cfg.carpeta_descarga, f"_tmp_{_uuid.uuid4().hex[:8]}")
+    os.makedirs(carpeta_tmp, exist_ok=True)
+
+    # Browser.setDownloadBehavior es el método correcto para Chrome headless --headless=new.
+    # Page.setDownloadBehavior está deprecado y es ignorado en headless moderno.
     try:
         driver.execute_cdp_cmd(
             "Browser.setDownloadBehavior",
-            {"behavior": "allow", "downloadPath": _dl_path, "eventsEnabled": True},
+            {
+                "behavior":      "allow",
+                "downloadPath":  carpeta_tmp,
+                "eventsEnabled": True,
+            },
         )
     except Exception:
-        pass
+        # Fallback para versiones antiguas de Chrome/Edge
+        driver.execute_cdp_cmd(
+            "Page.setDownloadBehavior",
+            {"behavior": "allow", "downloadPath": carpeta_tmp},
+        )
+
+    # Guardar la carpeta temporal en el driver para que descargar_excel la use
+    driver._sofia_tmp_dir = carpeta_tmp
+    info(f"Carpeta de descarga temporal: {carpeta_tmp}")
     return driver
 
 
@@ -979,11 +995,9 @@ def buscar_ficha_y_aprendiz(driver, numero_ficha: str, mtime_previo_ref: list) -
             "en el listado de Sofía Plus. Verifica el número de ficha."
         )
 
-    # Capturar mtime antes del clic Consultar
-    ruta_xls_prev = os.path.join(cfg.carpeta_descarga, "Reporte de Juicios Evaluativos.xls")
-    mtime_previo_ref[0] = (
-        os.path.getmtime(ruta_xls_prev) if os.path.exists(ruta_xls_prev) else 0
-    )
+    # La carpeta temporal es exclusiva de esta sesión, siempre estará vacía antes del clic.
+    # Usamos mtime 0 — cualquier archivo que aparezca es el que queremos.
+    mtime_previo_ref[0] = 0
 
     # Hacer clic en "Consultar"
     info("Haciendo clic en 'Consultar' ...")
@@ -1019,109 +1033,139 @@ def buscar_ficha_y_aprendiz(driver, numero_ficha: str, mtime_previo_ref: list) -
 
     driver.switch_to.default_content()
 
-    # Espera reactiva: busca en todas las rutas posibles (Chrome ignora CDP path en Windows)
+    # Espera reactiva: vigila la carpeta temporal del driver
+    _tmp = getattr(driver, "_sofia_tmp_dir", cfg.carpeta_descarga)
     t0 = time.time()
-    while time.time() - t0 < 8:
-        for _dir in _rutas_busqueda_descarga():
-            if (
-                glob.glob(os.path.join(_dir, "*.crdownload"))
-                or glob.glob(os.path.join(_dir, "Reporte de Juicios*"))
-                or glob.glob(os.path.join(_dir, "*.xls*"))
-            ):
-                break
-        else:
-            time.sleep(0.05)
-            continue
-        break
+    while time.time() - t0 < 10:
+        if glob.glob(os.path.join(_tmp, "*.crdownload")) or glob.glob(os.path.join(_tmp, "*.xls*")):
+            break
+        time.sleep(0.05)
 
 
 # ══════════════════════════════════════════════════════════════════
 #  DESCARGA DEL EXCEL
 # ══════════════════════════════════════════════════════════════════
 
-def descargar_excel(numero_ficha: str, mtime_previo: float, t_inicio: float = 0.0) -> Optional[str]:
+def descargar_excel(
+    numero_ficha: str,
+    mtime_previo: float,
+    t_inicio: float = 0.0,
+    carpeta_tmp: str = "",
+) -> Optional[str]:
+    """
+    Espera el XLS en `carpeta_tmp` (carpeta temporal exclusiva creada por configurar_driver),
+    lo renombra y lo mueve a cfg.carpeta_descarga/Ficha_XXXXX/.
+    Elimina la carpeta temporal al finalizar.
+    """
     titulo("PASO 5: Localizando archivo descargado")
 
-    rutas = _rutas_busqueda_descarga()
-    info(f"Buscando archivo en: {', '.join(rutas)}")
+    # Marcar inicio si no viene del caller (para medir tiempo total)
+    _t0 = t_inicio if t_inicio > 0 else time.time()
 
-    def _buscar_nuevo(mtime_ref: float) -> Optional[str]:
-        for directorio in rutas:
-            nombre_exacto = os.path.join(directorio, "Reporte de Juicios Evaluativos.xls")
-            if os.path.exists(nombre_exacto) and os.path.getmtime(nombre_exacto) > mtime_ref:
-                return nombre_exacto
-            recientes = [
-                f for f in glob.glob(os.path.join(directorio, "*.xls*"))
-                if not f.endswith(".crdownload") and os.path.getmtime(f) > mtime_ref
-            ]
-            if recientes:
-                return max(recientes, key=os.path.getmtime)
-        return None
+    # Si no se pasó carpeta_tmp, usar la carpeta configurada directamente
+    directorio = carpeta_tmp if carpeta_tmp and os.path.isdir(carpeta_tmp) else cfg.carpeta_descarga
+    info(f"Esperando archivo en: {directorio}")
 
-    archivo_final: Optional[str] = None
-    t_lim = time.time() + 60
+    # ── Esperar que aparezca el archivo XLS completo ─────────────
+    # Un archivo está completo cuando:
+    #   1. No hay .crdownload en la carpeta (descarga en progreso)
+    #   2. Existe un .xls* que no sea parcial
+    #   3. Su tamaño no cambia en dos lecturas consecutivas (Chrome lo liberó)
+    archivo_descargado: Optional[str] = None
+    t_lim = time.time() + 90  # hasta 90 s para conexiones lentas
+
+    _ultimo_candidato = ""
+    _ultimo_size      = -1
 
     while time.time() < t_lim:
-        archivo_final = _buscar_nuevo(mtime_previo)
-        if archivo_final:
+        # Esperar que desaparezca cualquier .crdownload
+        if glob.glob(os.path.join(directorio, "*.crdownload")):
+            time.sleep(0.1)
+            continue
+
+        candidatos = [
+            f for f in glob.glob(os.path.join(directorio, "*.xls*"))
+            if not f.endswith(".crdownload") and not f.endswith(".tmp")
+        ]
+        if not candidatos:
+            time.sleep(0.1)
+            continue
+
+        candidato = max(candidatos, key=os.path.getmtime)
+        try:
+            size_actual = os.path.getsize(candidato)
+        except OSError:
+            time.sleep(0.1)
+            continue
+
+        # Si el tamaño estabilizó respecto a la lectura anterior → listo
+        if candidato == _ultimo_candidato and size_actual == _ultimo_size and size_actual > 0:
+            archivo_descargado = candidato
             break
-        time.sleep(0.1)
 
-    if not archivo_final:
-        for directorio in rutas:
-            todos = [
-                f for f in glob.glob(os.path.join(directorio, "*.xls*"))
-                if not f.endswith(".crdownload")
-            ]
-            if todos:
-                archivo_final = max(todos, key=os.path.getmtime)
-                info(f"Usando archivo más reciente en {directorio}: {os.path.basename(archivo_final)}")
-                break
+        _ultimo_candidato = candidato
+        _ultimo_size      = size_actual
+        time.sleep(0.15)  # esperar un poco antes de re-leer el tamaño
 
-    if not archivo_final:
-        err(f"No se encontró ningún archivo .xls en: {', '.join(rutas)}")
+    if not archivo_descargado:
+        err(f"El archivo no apareció en {directorio} después de 90 s.")
+        err("Verifica que el reporte exista para esta ficha en Sofía Plus.")
+        _limpiar_tmp(directorio, carpeta_tmp)
         return None
 
-    # Esperar que termine cualquier descarga parcial
-    t_cr = time.time() + 20
-    for directorio in rutas:
-        while time.time() < t_cr:
-            if not glob.glob(os.path.join(directorio, "*.crdownload")):
-                break
-            time.sleep(0.05)
+    _t_descarga = time.time() - _t0
+    ok(f"Archivo descargado: {os.path.basename(archivo_descargado)} ({_t_descarga:.1f} s)")
 
-    ok(f"Archivo listo: {os.path.basename(archivo_final)}")
+    # ── Renombrar y mover a cfg.carpeta_descarga/Ficha_XXXXX/ ────
+    ext          = os.path.splitext(archivo_descargado)[1]
+    destino_dir  = _carpeta_ficha(numero_ficha)
+    nombre_final = f"Reporte de Juicios Evaluativos - {numero_ficha}{ext}"
+    ruta_final   = os.path.join(destino_dir, nombre_final)
 
-    # Eliminar reportes anteriores de esta ficha
-    for viejo in glob.glob(os.path.join(cfg.carpeta_descarga, "juicios_*.xls*")):
+    # Reintentar el rename hasta 3 s por si Chrome aún tiene el handle abierto
+    _movido = False
+    _t_rename = time.time() + 3
+    while time.time() < _t_rename:
         try:
-            os.remove(viejo)
+            if os.path.exists(ruta_final):
+                os.remove(ruta_final)
+            os.rename(archivo_descargado, ruta_final)
+            _movido = True
+            break
         except OSError:
-            pass
+            time.sleep(0.2)  # Chrome puede tener el handle abierto brevemente
 
-    # Mover a carpeta de ficha
-    ext         = os.path.splitext(archivo_final)[1]
-    destino_dir = _carpeta_ficha(numero_ficha)
-    nuevo_nombre = os.path.join(
-        destino_dir,
-        f"Reporte de Juicios Evaluativos - {numero_ficha}{ext}",
-    )
+    if not _movido:
+        err(f"No se pudo mover el archivo a {destino_dir}")
+        _limpiar_tmp(directorio, carpeta_tmp)
+        return None
 
+    _t_total = time.time() - _t0
+    ok(f"Guardado en: {os.path.relpath(ruta_final, cfg.carpeta_descarga)}")
+    info(f"Tiempo total (descarga + mover): {_t_total:.1f} s")
+
+    _limpiar_tmp(directorio, carpeta_tmp)
+    return ruta_final
+
+
+def _limpiar_tmp(directorio: str, carpeta_tmp: str) -> None:
+    """Elimina completamente la carpeta temporal y todo su contenido."""
+    if not carpeta_tmp or not os.path.isdir(carpeta_tmp):
+        return
+    if carpeta_tmp == cfg.carpeta_descarga:
+        return  # nunca borrar la carpeta principal
+    # Verificar que sea una subcarpeta de cfg.carpeta_descarga (seguridad extra)
     try:
-        if os.path.abspath(archivo_final) != os.path.abspath(nuevo_nombre):
-            if os.path.exists(nuevo_nombre):
-                os.remove(nuevo_nombre)
-            os.rename(archivo_final, nuevo_nombre)
-        _t_dl = time.time() - (t_inicio or time.time())
-        ok(f"Archivo guardado: {os.path.basename(nuevo_nombre)}")
-        print(f"  {AMARILLO}{NEGRITA}⏱  Descarga completa (inicio→renombrado): {_t_dl:.1f} s{RESET}")
-    except OSError as ex:
-        info(f"No se pudo mover ({ex}), usando ubicación original.")
-        _t_dl = time.time() - (t_inicio or time.time())
-        print(f"  {AMARILLO}{NEGRITA}⏱  Descarga completa (inicio→renombrado): {_t_dl:.1f} s{RESET}")
-        nuevo_nombre = archivo_final
-
-    return nuevo_nombre
+        if not os.path.abspath(carpeta_tmp).startswith(os.path.abspath(cfg.carpeta_descarga)):
+            return
+    except Exception:
+        return
+    try:
+        import shutil
+        shutil.rmtree(carpeta_tmp, ignore_errors=True)
+        info(f"Carpeta temporal eliminada: {os.path.basename(carpeta_tmp)}")
+    except Exception:
+        pass
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -1499,18 +1543,6 @@ def _sufijo_nombre_archivo(nombre: str, apellido: str) -> str:
 # ══════════════════════════════════════════════════════════════════
 #  UTILIDADES DE ARCHIVOS
 # ══════════════════════════════════════════════════════════════════
-
-def _rutas_busqueda_descarga() -> list:
-    """Carpetas donde Chrome pudo haber descargado el XLS (en orden de prioridad)."""
-    rutas = [cfg.carpeta_descarga]
-    sys_downloads = str(Path.home() / "Downloads")
-    if sys_downloads != cfg.carpeta_descarga and os.path.isdir(sys_downloads):
-        rutas.append(sys_downloads)
-    padre = str(Path(cfg.carpeta_descarga).parent)
-    if padre not in rutas and os.path.isdir(padre):
-        rutas.append(padre)
-    return rutas
-
 
 def _carpeta_ficha(numero_ficha: str) -> str:
     ruta = os.path.join(cfg.carpeta_descarga, f"Ficha_{numero_ficha}")

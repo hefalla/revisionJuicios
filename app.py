@@ -133,6 +133,7 @@ PASOS_COMPLETO = [
 def _run_descargar(task_id: str, usuario: str, contrasena: str, numero_ficha: str):
     task   = _get_task(task_id)
     driver = None
+    _t0    = time.time()
     with _log_context(task):
         try:
             _paso(task, 0, "en_curso")
@@ -157,7 +158,9 @@ def _run_descargar(task_id: str, usuario: str, contrasena: str, numero_ficha: st
             _paso(task, 4, "listo")
 
             _paso(task, 5, "en_curso")
-            ruta = bk.descargar_excel(numero_ficha, mtime_ref[0])
+            ruta = bk.descargar_excel(numero_ficha, mtime_ref[0],
+                                      t_inicio=_t0,
+                                      carpeta_tmp=getattr(driver, "_sofia_tmp_dir", ""))
             if ruta:
                 task["archivo"] = ruta
                 _paso(task, 5, "listo")
@@ -233,6 +236,7 @@ def _run_completo(
 ):
     task   = _get_task(task_id)
     driver = None
+    _t0    = time.time()
     with _log_context(task):
         try:
             _paso(task, 0, "en_curso")
@@ -257,7 +261,9 @@ def _run_completo(
             _paso(task, 4, "listo")
 
             _paso(task, 5, "en_curso")
-            ruta_excel = bk.descargar_excel(numero_ficha, mtime_ref[0])
+            ruta_excel = bk.descargar_excel(numero_ficha, mtime_ref[0],
+                                             t_inicio=_t0,
+                                             carpeta_tmp=getattr(driver, "_sofia_tmp_dir", ""))
             if not ruta_excel:
                 _paso(task, 5, "error")
                 _fin(task, False, "No se encontró el archivo descargado.")
